@@ -218,10 +218,10 @@ Use `{"mode":"demo"}` to switch back. Switching mode does not reset cache conten
 or counters. To compare separate runs, restart the proxy and record the policy,
 capacity, TTL, dataset size, alpha, concurrency, and RPS limit for each run.
 
-Hit rates are cumulative since cache creation. Dashboard throughput is derived
-from primary cache lookups, rather than counting every HTTP request. A higher
-alpha does not guarantee that SIEVE wins. The [comparison limitations](#current-scope)
-also matter when interpreting the charts.
+Hit rates are cumulative since cache creation. Dashboard throughput measures
+primary cache lookups per second. In demo mode, a primary hit can fill a shadow
+miss with the cached response and its remaining TTL. A shadow hit keeps its
+own entry when the primary fetches from the origin.
 
 ## Configuration
 
@@ -279,7 +279,7 @@ ports on the host. Run the demo on a trusted local machine.
 | Metrics `:9090` | `GET /api/stats` | Primary/comparison cache statistics and mode |
 | Metrics `:9090` | `POST /api/mode` | Set `"demo"` or `"bench"`; invalid modes return 400 |
 | Metrics `:9090` | `GET /ws/metrics` | WebSocket snapshots approximately every 500 ms |
-| Metrics `:9090` | `GET /metrics` | Prometheus recorder output; cache instruments are not registered yet |
+| Metrics `:9090` | `GET /metrics` | Prometheus cache counters, occupancy, capacity, and lookup rate |
 | Loadgen `:9091` | `GET /status` | Alpha, running state, completed requests, and startup parameters |
 | Loadgen `:9091` | `POST /control` | Update `alpha` and/or `running` |
 | Origin `:3000` | `GET /health` | `ok` |
@@ -296,6 +296,15 @@ Locally generated upstream-error responses do not necessarily include them.
 
 For response fields, see [`PolicyMetrics` and `MetricsSnapshot`](crates/proxy-server/src/metrics.rs).
 A `hit_rate` is a fraction from 0 to 1; the dashboard displays a percentage.
+
+Prometheus samples the caches about every 500 ms. The `policy` and `role`
+labels distinguish series even when both caches use the same policy.
+
+| Series | Measures |
+| --- | --- |
+| `colander_cache_hits_total`, `colander_cache_misses_total`, `colander_cache_evictions_total` | Cumulative observed events by policy and role |
+| `colander_cache_keys`, `colander_cache_capacity` | Occupied slots and configured capacity by policy and role |
+| `colander_cache_lookups_per_second` | Primary lookups per second over the latest sample interval |
 
 ### Redis protocol subset
 
@@ -332,9 +341,9 @@ implemented. The following boundaries describe the code on this branch:
 | Area | Current limitation |
 | --- | --- |
 | HTTP forwarding and caching | Conservatively bypasses personalized, conditional, range, and `Vary` traffic. Variant-aware storage, validators, full age calculations, related-resource invalidation, and stale revalidation are not implemented. See [HTTP caching behavior](docs/http-caching.md). |
-| Policy comparison | A primary hit does not fill a shadow miss; a primary miss can replace a shadow hit. Treat dashboard comparisons as exploratory, not an unbiased policy benchmark. |
+| Policy comparison | RESP and bench-mode traffic affect only the primary cache. For comparable hit rates, start with fresh caches and keep the HTTP workload in demo mode. |
 | RESP2 | Supports the [command subset](#redis-protocol-subset), with binary-safe keys isolated from HTTP entries. General Redis command compatibility and persistence are not implemented. |
-| Prometheus | The recorder and endpoint exist, but application cache metrics and latency histograms are not wired up. Use `/api/stats` or `/ws/metrics` for current statistics. |
+| Prometheus | Counters accumulate across policy reloads. A reload between samples can leave some activity unobserved. Latency histograms are still open work. |
 | Benchmarks | The Criterion target is a placeholder; it currently contains no measurements. |
 
 Eligible GET/200 responses can be cached within the body-size limit. Request
@@ -398,7 +407,7 @@ benchmark numbers.
 | Two cache checks both hit | Use a fresh item ID or restart the proxy; the entry may already be cached. |
 | Node engine or install errors | Check `node --version` against the requirements above, then run `npm ci` in `dashboard/`. |
 | Redis command returns an error | Check the [supported command subset](#redis-protocol-subset); options such as `NX` and commands such as `EXPIRE` are unsupported. |
-| Prometheus has no cache series | Application instruments are not wired up yet; use `/api/stats` or `/ws/metrics`. |
+| Prometheus has no cache series | Scrape port 9090 at `/metrics` after the first sample. Check the configured comparison policy if only primary series appear. |
 
 ## References
 
