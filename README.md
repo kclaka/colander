@@ -298,7 +298,9 @@ For response fields, see [`PolicyMetrics` and `MetricsSnapshot`](crates/proxy-se
 A `hit_rate` is a fraction from 0 to 1; the dashboard displays a percentage.
 
 Prometheus samples the caches about every 500 ms. The `policy` and `role`
-labels distinguish series even when both caches use the same policy.
+labels distinguish series even when both caches use the same policy. Counters
+accumulate across policy reloads. A reload between samples can leave some
+activity unobserved. Latency histograms are still open work.
 
 | Series | Measures |
 | --- | --- |
@@ -343,8 +345,7 @@ implemented. The following boundaries describe the code on this branch:
 | HTTP forwarding and caching | Conservatively bypasses personalized, conditional, range, and `Vary` traffic. Variant-aware storage, validators, full age calculations, related-resource invalidation, and stale revalidation are not implemented. See [HTTP caching behavior](docs/http-caching.md). |
 | Policy comparison | RESP and bench-mode traffic affect only the primary cache. For comparable hit rates, start with fresh caches and keep the HTTP workload in demo mode. |
 | RESP2 | Supports the [command subset](#redis-protocol-subset), with binary-safe keys isolated from HTTP entries. General Redis command compatibility and persistence are not implemented. |
-| Prometheus | Counters accumulate across policy reloads. A reload between samples can leave some activity unobserved. Latency histograms are still open work. |
-| Benchmarks | The Criterion target is a placeholder; it currently contains no measurements. |
+| Performance measurements | Hit rates are cumulative. See the [metrics API](#api) for exported statistics and [Development](#development) for benchmark coverage. |
 
 Eligible GET/200 responses can be cached within the body-size limit. Request
 headers are forwarded with hop-by-hop fields removed. Credentials, cookies,
