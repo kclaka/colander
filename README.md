@@ -380,9 +380,21 @@ npm run build
 ```
 
 The dashboard lint, Vitest, and build checks also run in GitHub Actions.
-[`cache_bench.rs`](crates/colander-cache/benches/cache_bench.rs) is an empty
-Criterion harness; adding workloads there is needed before reporting repository
-benchmark numbers.
+
+### Cache policy benchmarks
+
+```bash
+cargo bench -p colander-cache --bench cache_bench
+```
+
+Each SIEVE, LRU, and FIFO measurement starts with the same 1,024 resident keys
+and replays 8,192 lookups, inserting on a miss. The hot trace cycles through 64
+resident keys. The scan visits a new key on every lookup. The mixed trace uses a
+Zipf distribution over 4,096 keys with alpha 1.1 and seed 42.
+
+Criterion times the single-threaded policy operations. Trace generation, cache
+warm-up, and teardown happen outside the timed loop. Results include elapsed
+time per trace and lookups per second. CI runs all nine cases once in test mode.
 
 ### Project map
 

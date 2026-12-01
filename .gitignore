@@ -1,5 +1,6 @@
 # Rust
 /target/
+/crates/colander-cache/target/criterion/
 **/*.rs.bk
 Cargo.lock
 

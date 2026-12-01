@@ -12,6 +12,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace -- -D warnings -A dead_code
       - run: cargo test --workspace
+      - run: cargo test -p colander-cache --bench cache_bench
   dashboard:
     runs-on: ubuntu-latest
     defaults:
