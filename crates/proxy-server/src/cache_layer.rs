@@ -104,7 +104,7 @@ fn build_cache(policy: &str, capacity: usize) -> CacheInner {
 pub struct CacheLayer {
     primary: CacheInner,
     comparison: Option<CacheInner>,
-    demo_mode: AtomicBool,
+    demo_mode: Arc<AtomicBool>,
     default_ttl_secs: AtomicU64,
     pub max_body_size: usize,
     fill_hasher: RandomState,
@@ -132,7 +132,7 @@ impl CacheLayer {
         Self {
             primary,
             comparison,
-            demo_mode: AtomicBool::new(true),
+            demo_mode: Arc::new(AtomicBool::new(true)),
             default_ttl_secs: AtomicU64::new(default_ttl.as_secs()),
             max_body_size,
             fill_hasher: RandomState::new(),
@@ -309,6 +309,11 @@ impl CacheLayer {
 
     pub fn comparison_name(&self) -> Option<&'static str> {
         self.comparison.as_ref().map(|c| c.name())
+    }
+
+    /// Keep mode updates visible to requests holding either cache during a reload.
+    pub fn share_mode_with(&mut self, current: &Self) {
+        self.demo_mode = Arc::clone(&current.demo_mode);
     }
 
     pub fn is_demo_mode(&self) -> bool {

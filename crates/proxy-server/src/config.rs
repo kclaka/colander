@@ -185,14 +185,14 @@ pub fn diff_and_apply(old: &Config, new: &Config, cache_swap: &ArcSwap<CacheLaye
     if old.cache.eviction_policy != new.cache.eviction_policy
         || old.cache.comparison_policy != new.cache.comparison_policy
     {
-        let replacement = CacheLayer::new(
+        let mut replacement = CacheLayer::new(
             &effective.cache.eviction_policy,
             effective.cache.comparison_policy.as_deref(),
             effective.cache.capacity,
             Duration::from_secs(effective.cache.default_ttl_seconds),
             effective.cache.max_body_size_bytes,
         );
-        replacement.set_mode(current.mode());
+        replacement.share_mode_with(&current);
         cache_swap.store(Arc::new(replacement));
         tracing::info!("eviction policies reloaded; cache cleared, mode preserved");
     } else {
@@ -285,11 +285,16 @@ mod tests {
         let effective = diff_and_apply(&old, &edited, &cache);
         assert_eq!(effective.cache.capacity, old.cache.capacity);
         edited.cache.eviction_policy = "fifo".into();
+        let pending_mode_request = cache.load();
         let effective = diff_and_apply(&effective, &edited, &cache);
         assert_eq!(effective.cache.capacity, old.cache.capacity);
         assert_eq!(cache.load().max_body_size, old.cache.max_body_size_bytes);
         assert_eq!(cache.load().mode(), CacheMode::Bench);
         assert_eq!(cache.load().primary_name(), "FIFO");
+
+        // A mode request can load the old cache before the watcher swaps policies.
+        pending_mode_request.set_mode(CacheMode::Demo);
+        assert_eq!(cache.load().mode(), CacheMode::Demo);
     }
 
     #[test]
