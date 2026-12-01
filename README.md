@@ -342,7 +342,7 @@ implemented. The following boundaries describe the code on this branch:
 
 | Area | Current limitation |
 | --- | --- |
-| HTTP forwarding and caching | Conservatively bypasses personalized, conditional, range, and `Vary` traffic. Variant-aware storage, validators, full age calculations, related-resource invalidation, and stale revalidation are not implemented. See [HTTP caching behavior](docs/http-caching.md). |
+| HTTP forwarding and caching | Conservatively bypasses personalized, conditional, range, and `Vary` traffic. Open work includes variant-aware storage, validators, related-resource invalidation, and stale revalidation. See [HTTP caching behavior](docs/http-caching.md). |
 | Policy comparison | RESP and bench-mode traffic affect only the primary cache. For comparable hit rates, start with fresh caches and keep the HTTP workload in demo mode. |
 | RESP2 | Supports the [command subset](#redis-protocol-subset), with binary-safe keys isolated from HTTP entries. General Redis command compatibility and persistence are not implemented. |
 | Performance measurements | Hit rates are cumulative. See the [metrics API](#api) for exported statistics and [Development](#development) for benchmark coverage. |

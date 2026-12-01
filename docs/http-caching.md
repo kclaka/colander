@@ -28,12 +28,17 @@ admission rules. A canceled fetch allows a waiter to take over. The original
 request deadline covers both waiting and forwarding. Requests that bypass cache
 lookup go directly to the origin.
 
-Repeated Cache-Control fields are combined. s-maxage takes precedence over
-max-age regardless of directive order. Invalid or duplicate freshness directives
-prevent caching. Upstream Age reduces remaining freshness; cache hits increase
-Age with their residence time. This is a conservative cache, not a complete RFC
-9111 implementation: validators, full age calculations, related-resource
-invalidation and stale revalidation are not implemented.
+The proxy combines repeated `Cache-Control` fields. It uses `s-maxage`, `max-age`,
+`Expires`, then the configured default TTL, in that order. With `Expires`, the
+freshness lifetime runs from the origin's `Date` to `Expires`. If `Date` is
+absent, the interval starts when the proxy receives the headers.
+Malformed or duplicate freshness directives bypass storage. The same applies to
+an invalid or repeated `Date`, `Age`, or `Expires` used in the calculation.
+
+The proxy compares the time since the origin's `Date` with the upstream `Age`
+plus request transit time and uses the larger value. Reading the body and holding
+the entry in cache both consume its remaining lifetime. A hit reports the resulting
+`Age` in seconds. [HTTP freshness and age calculations](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.2)
 
 upstream.timeout_ms bounds receiving upstream headers and reading response bodies.
 Timeouts before response headers are returned produce 504; a timeout during a
