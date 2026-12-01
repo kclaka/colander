@@ -16,6 +16,18 @@ its caller. The proxy discards that GET's pending cache fill if an intervening
 write succeeded. When a policy reload overlaps the write, invalidation applies
 to the cache active when the origin returns success.
 
+Concurrent eligible GETs for the same host and URI share one pending origin
+fetch. Once it fills the cache, waiting requests look up the entry normally,
+receive `X-Cache: HIT`, and count once in each active policy's statistics.
+The fetching request receives `X-Cache: MISS`. A successful write wakes waiters
+to look up the new generation immediately.
+
+When a response cannot be stored (for example, `Vary`, `no-store`, or an
+oversized body), each waiter can forward its own request and apply the usual
+admission rules. A canceled fetch allows a waiter to take over. The original
+request deadline covers both waiting and forwarding. Requests that bypass cache
+lookup go directly to the origin.
+
 Repeated Cache-Control fields are combined. s-maxage takes precedence over
 max-age regardless of directive order. Invalid or duplicate freshness directives
 prevent caching. Upstream Age reduces remaining freshness; cache hits increase

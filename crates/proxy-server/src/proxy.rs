@@ -49,9 +49,10 @@ pub async fn proxy_handler(
         parts.uri
     );
     let pending_fill = if cacheable_request {
-        match cache.lookup_http(&cache_key) {
-            HttpLookup::Hit(cached) => return cached_response(&cache, &cached),
-            HttpLookup::Miss(fill) => Some(fill),
+        match timeout_at(deadline, cache.lookup_http(&cache_key)).await {
+            Ok(HttpLookup::Hit(cached)) => return cached_response(&cache, &cached),
+            Ok(HttpLookup::Miss(fill)) => Some(fill),
+            Err(_) => return gateway_error(StatusCode::GATEWAY_TIMEOUT),
         }
     } else {
         None
@@ -90,8 +91,9 @@ pub async fn proxy_handler(
     if invalidates && parts.status.as_u16() < 400 {
         state.cache.load().invalidate_http(&cache_key);
     }
-    let pending_fill = pending_fill
-        .filter(|_| parts.status == StatusCode::OK && response_is_cacheable(&parts.headers));
+    let cacheable = pending_fill.is_some()
+        && parts.status == StatusCode::OK
+        && response_is_cacheable(&parts.headers);
     let ttl = extract_ttl(&parts.headers).unwrap_or(cache.default_ttl());
     let age = parts
         .headers
@@ -108,8 +110,16 @@ pub async fn proxy_handler(
         .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|size| size > cache.max_body_size as u64);
 
+    let pending_fill = pending_fill.and_then(|fill| {
+        if cacheable && !known_large && !ttl.is_zero() {
+            Some(fill)
+        } else {
+            fill.skip_storage();
+            None
+        }
+    });
     let mut buffered = BytesMut::new();
-    if let Some(fill) = pending_fill.filter(|_| !known_large && !ttl.is_zero()) {
+    if let Some(fill) = pending_fill {
         loop {
             match timeout_at(deadline, body.frame()).await {
                 Ok(Some(Ok(frame))) => {
@@ -117,6 +127,7 @@ pub async fn proxy_handler(
                         Ok(data) => buffered.extend_from_slice(&data),
                         Err(trailers) => {
                             // Preserve trailers, but don't store responses that have them.
+                            fill.skip_storage();
                             let prefix = stream::iter(vec![
                                 Ok(Frame::data(buffered.freeze())),
                                 Ok(trailers),
@@ -154,6 +165,7 @@ pub async fn proxy_handler(
                 }
             }
         }
+        fill.skip_storage();
     }
     // Non-cacheable and oversized responses are streamed with bounded buffering.
     let prefix = stream::iter(if buffered.is_empty() {
@@ -333,7 +345,12 @@ mod tests {
         let mut response = Response::builder().header("cache-control", "public, max-age=60");
         match path.as_str() {
             "/private" => response = response.header("set-cookie", "session=secret"),
-            "/vary" => response = response.header("vary", "Accept-Language"),
+            "/vary" => {
+                response = response.header("vary", "Accept-Language");
+                if let Some(language) = req.headers().get("accept-language") {
+                    response = response.header("content-language", language);
+                }
+            }
             "/multiple" => response = response.header("cache-control", "private=\"X-Secret\""),
             "/age" => response = response.header("age", "120"),
             "/hop" => {
@@ -556,6 +573,116 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct OriginGate {
+        calls: AtomicUsize,
+        started: Notify,
+        resume: Notify,
+    }
+
+    async fn hold_first_response() -> (Arc<AppState>, tokio::task::JoinHandle<()>, Arc<OriginGate>)
+    {
+        let gate = Arc::new(OriginGate::default());
+        let router = Router::new().fallback(any({
+            let gate = gate.clone();
+            move |req: Request<Body>| {
+                let gate = gate.clone();
+                async move {
+                    let first = gate.calls.fetch_add(1, Ordering::SeqCst) == 0;
+                    let response = origin(req).await;
+                    if first {
+                        gate.started.notify_one();
+                        gate.resume.notified().await;
+                    }
+                    response
+                }
+            }
+        }));
+        let (state, server) = serve_origin(router).await;
+        (state, server, gate)
+    }
+
+    async fn start_held_get(
+        state: &Arc<AppState>,
+        gate: &OriginGate,
+        req: Request<Body>,
+    ) -> tokio::task::JoinHandle<Response<Body>> {
+        let state = state.clone();
+        let first = tokio::spawn(async move { request(&state, req).await });
+        tokio::time::timeout(Duration::from_secs(2), gate.started.notified())
+            .await
+            .unwrap();
+        first
+    }
+
+    #[tokio::test]
+    async fn coalesces_a_cold_burst_into_one_origin_fetch() {
+        let (state, server, gate) = hold_first_response().await;
+        let first = start_held_get(&state, &gate, get("/item")).await;
+        let mut readers = std::pin::pin!(futures_util::future::join_all(
+            (0..8).map(|_| request(&state, get("/item")))
+        ));
+        assert!(futures_util::poll!(&mut readers).is_pending());
+        gate.resume.notify_one();
+        assert_get(first.await.unwrap(), "MISS", "body").await;
+        for response in readers.await {
+            assert_get(response, "HIT", "body").await;
+        }
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+        let cache = state.cache.load();
+        for stats in [cache.primary_stats(), cache.comparison_stats().unwrap()] {
+            assert_eq!((stats.hits, stats.misses), (8, 1));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn vary_releases_waiters_to_fetch_their_own_representations() {
+        let (state, server, gate) = hold_first_response().await;
+        let language = |lang| {
+            Request::get("/vary")
+                .header("accept-language", lang)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let first = start_held_get(&state, &gate, language("en")).await;
+        let mut second = std::pin::pin!(request(&state, language("fr")));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        gate.resume.notify_one();
+        assert_eq!(first.await.unwrap().headers()["content-language"], "en");
+        let response = second.await;
+        assert_eq!(response.headers()["content-language"], "fr");
+        assert_get(response, "MISS", "body").await;
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.cache.load().primary_stats().current_size, 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_waiter_keeps_its_deadline_and_personalized_requests_bypass_the_fill() {
+        let (state, server, gate) = hold_first_response().await;
+        let first = start_held_get(&state, &gate, get("/item")).await;
+        let waiting = proxy_handler(
+            State(state.clone()),
+            axum::Extension(UpstreamTimeout(Duration::from_millis(20))),
+            get("/item"),
+        )
+        .await;
+        assert_eq!(waiting.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+
+        let private = Request::get("/item")
+            .header("cookie", "locale=en")
+            .body(Body::empty())
+            .unwrap();
+        assert_get(request(&state, private).await, "MISS", "body").await;
+        gate.resume.notify_one();
+        assert_get(first.await.unwrap(), "MISS", "body").await;
+        assert_get(request(&state, get("/item")).await, "HIT", "body").await;
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn older_get_cannot_overwrite_the_fill_after_a_successful_write() {
         let (router, started, resume) = pausable_origin(Method::GET);
@@ -566,8 +693,10 @@ mod tests {
             .await
             .unwrap();
 
+        let mut waiter = std::pin::pin!(request(&state, get("/resource")));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
         assert_eq!(request(&state, put()).await.status(), StatusCode::OK);
-        assert_get(request(&state, get("/resource")).await, "MISS", "new").await;
+        assert_get(waiter.await, "MISS", "new").await;
         resume.notify_one();
         assert_get(old.await.unwrap(), "MISS", "old").await;
         assert_get(request(&state, get("/resource")).await, "HIT", "new").await;
