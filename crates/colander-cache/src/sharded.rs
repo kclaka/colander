@@ -1,4 +1,4 @@
-use crate::traits::{CachePolicy, CacheStats, CachedResponse};
+use crate::traits::{CachePolicy, CacheStats, CachedResponse, InspectableCachePolicy};
 use parking_lot::RwLock;
 use std::sync::{Arc, OnceLock};
 
@@ -46,9 +46,15 @@ impl<T: CachePolicy> ShardedCache<T> {
         self.shards[idx].write().get(key)
     }
 
-    /// Inspect without counting another request or updating eviction policy state.
-    pub fn peek(&self, key: &str) -> Option<Arc<CachedResponse>> {
-        self.shards[self.shard_index(key)].read().peek(key)
+    /// Fill a missing or expired entry without counting an extra lookup.
+    pub fn insert_if_absent(&self, key: &str, value: &CachedResponse)
+    where
+        T: InspectableCachePolicy,
+    {
+        let mut shard = self.shards[self.shard_index(key)].write();
+        if !shard.contains_live(key) {
+            shard.insert(key.to_owned(), value.clone());
+        }
     }
 
     /// Insert a key-value pair. Takes a write lock on one shard.

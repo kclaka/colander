@@ -1,5 +1,5 @@
 use crate::arena::{Arena, Node, NIL};
-use crate::traits::{CachePolicy, CacheStats, CachedResponse};
+use crate::traits::{CachePolicy, CacheStats, CachedResponse, InspectableCachePolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -94,13 +94,16 @@ impl SieveCache {
     }
 }
 
-impl CachePolicy for SieveCache {
-    fn peek(&self, key: &str) -> Option<Arc<CachedResponse>> {
-        let index = *self.map.get(key)?;
-        let node = self.arena.get(index)?;
-        (!node.value.is_expired()).then(|| Arc::clone(&node.value))
+impl InspectableCachePolicy for SieveCache {
+    fn contains_live(&self, key: &str) -> bool {
+        self.map
+            .get(key)
+            .and_then(|&index| self.arena.get(index))
+            .is_some_and(|node| !node.value.is_expired())
     }
+}
 
+impl CachePolicy for SieveCache {
     fn get(&mut self, key: &str) -> Option<Arc<CachedResponse>> {
         if let Some(&index) = self.map.get(key) {
             let node = self.arena.get(index).unwrap();

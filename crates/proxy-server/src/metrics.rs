@@ -4,6 +4,7 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use axum::Json;
+use colander_cache::traits::CacheStats;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,41 +41,30 @@ pub struct PolicyMetrics {
 }
 
 impl PolicyMetrics {
-    fn from_cache(cache: &CacheLayer, primary: bool) -> Option<Self> {
-        if primary {
-            let stats = cache.primary_stats();
-            let total = stats.hits + stats.misses;
-            Some(PolicyMetrics {
-                name: cache.primary_name().to_string(),
-                hit_rate: if total > 0 {
-                    stats.hits as f64 / total as f64
-                } else {
-                    0.0
-                },
-                hits: stats.hits,
-                misses: stats.misses,
-                evictions: stats.evictions,
-                size: stats.current_size,
-                capacity: stats.capacity,
-            })
-        } else {
-            let stats = cache.comparison_stats()?;
-            let name = cache.comparison_name()?;
-            let total = stats.hits + stats.misses;
-            Some(PolicyMetrics {
-                name: name.to_string(),
-                hit_rate: if total > 0 {
-                    stats.hits as f64 / total as f64
-                } else {
-                    0.0
-                },
-                hits: stats.hits,
-                misses: stats.misses,
-                evictions: stats.evictions,
-                size: stats.current_size,
-                capacity: stats.capacity,
-            })
+    fn new(name: &str, stats: CacheStats) -> Self {
+        let total = stats.hits + stats.misses;
+        Self {
+            name: name.to_owned(),
+            hit_rate: if total > 0 {
+                stats.hits as f64 / total as f64
+            } else {
+                0.0
+            },
+            hits: stats.hits,
+            misses: stats.misses,
+            evictions: stats.evictions,
+            size: stats.current_size,
+            capacity: stats.capacity,
         }
+    }
+
+    fn snapshot(cache: &CacheLayer) -> (Self, Option<Self>) {
+        let primary = Self::new(cache.primary_name(), cache.primary_stats());
+        let comparison = cache
+            .comparison_name()
+            .zip(cache.comparison_stats())
+            .map(|(name, stats)| Self::new(name, stats));
+        (primary, comparison)
     }
 }
 
@@ -88,15 +78,14 @@ pub async fn metrics_broadcaster(
     let mut previous_cache: Option<Arc<CacheLayer>> = None;
     let mut previous_primary: Option<PolicyMetrics> = None;
     let mut previous_comparison: Option<PolicyMetrics> = None;
-    let mut previous_sample = Instant::now();
+    let mut previous_sample = start_time;
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         interval.tick().await;
 
         let cache = state.cache.load_full();
-        let primary = PolicyMetrics::from_cache(&cache, true).unwrap(); // primary always Some
-        let comparison = PolicyMetrics::from_cache(&cache, false);
+        let (primary, comparison) = PolicyMetrics::snapshot(&cache);
 
         let now = Instant::now();
         let window = now.duration_since(previous_sample);
@@ -244,8 +233,7 @@ pub async fn set_mode_handler(
 /// GET /api/stats — one-shot stats endpoint.
 pub async fn stats_handler(State(state): State<MetricsState>) -> impl IntoResponse {
     let cache = state.app.cache.load();
-    let primary = PolicyMetrics::from_cache(&cache, true);
-    let comparison = PolicyMetrics::from_cache(&cache, false);
+    let (primary, comparison) = PolicyMetrics::snapshot(&cache);
 
     Json(serde_json::json!({
         "primary": primary,

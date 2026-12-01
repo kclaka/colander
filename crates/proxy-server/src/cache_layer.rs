@@ -35,11 +35,11 @@ enum CacheInner {
 }
 
 impl CacheInner {
-    fn peek(&self, key: &str) -> Option<Arc<CachedResponse>> {
+    fn insert_if_absent(&self, key: &str, value: &CachedResponse) {
         match self {
-            CacheInner::Sieve(c) => c.peek(key),
-            CacheInner::Lru(c) => c.peek(key),
-            CacheInner::Fifo(c) => c.peek(key),
+            CacheInner::Sieve(c) => c.insert_if_absent(key, value),
+            CacheInner::Lru(c) => c.insert_if_absent(key, value),
+            CacheInner::Fifo(c) => c.insert_if_absent(key, value),
         }
     }
 
@@ -153,7 +153,7 @@ impl CacheLayer {
                 // A shadow miss still needs the object when primary serves a hit.
                 if !hit {
                     if let Some(value) = &primary_result {
-                        comp.insert(key.to_owned(), (**value).clone());
+                        comp.insert_if_absent(key, value);
                     }
                 }
                 hit
@@ -174,11 +174,7 @@ impl CacheLayer {
     pub fn insert(&self, key: String, value: CachedResponse) {
         if self.is_demo_mode() {
             if let Some(comp) = &self.comparison {
-                // A primary miss may already be a shadow hit. Preserve its entry
-                // and policy state; a second lookup must not skew hit counters.
-                if comp.peek(&key).is_none() {
-                    comp.insert(key.clone(), value.clone());
-                }
+                comp.insert_if_absent(&key, &value);
             }
         }
         self.primary.insert(key, value);
@@ -375,8 +371,8 @@ mod comparison_tests {
             cache.build_response(200, vec![], Bytes::from_static(b"fresh"), None),
         );
         let comparison = cache.comparison.as_ref().unwrap();
-        assert_eq!(comparison.peek("key").unwrap().body, "old");
         assert_eq!((comparison.stats().hits, comparison.stats().misses), (1, 0));
+        assert_eq!(comparison.get("key").unwrap().body, "old");
     }
 
     #[test]
