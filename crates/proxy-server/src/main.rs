@@ -65,13 +65,11 @@ async fn main() {
         config.cache.max_body_size_bytes,
     ));
 
-    let cache_swap = Arc::new(ArcSwap::from(cache));
-
     // Build HTTP client for upstream requests
     let client = Client::builder(TokioExecutor::new()).build_http();
 
     let state = Arc::new(AppState {
-        cache: ArcSwap::from(cache_swap.load_full()),
+        cache: ArcSwap::from(cache),
         client,
         upstream_url: config.upstream.url.clone(),
     });
