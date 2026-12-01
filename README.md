@@ -334,8 +334,7 @@ implemented. The following boundaries describe the code on this branch:
 | HTTP forwarding and caching | Conservatively bypasses personalized, conditional, range, and `Vary` traffic. Variant-aware storage, validators, full age calculations, related-resource invalidation, and stale revalidation are not implemented. See [HTTP caching behavior](docs/http-caching.md). |
 | Policy comparison | A primary hit does not fill a shadow miss; a primary miss can replace a shadow hit. Treat dashboard comparisons as exploratory, not an unbiased policy benchmark. |
 | RESP2 | Supports the [command subset](#redis-protocol-subset), with binary-safe keys isolated from HTTP entries. General Redis command compatibility and persistence are not implemented. |
-| Prometheus | The recorder and endpoint exist, but application cache metrics and latency histograms are not wired up. Use `/api/stats` or `/ws/metrics` for current statistics. |
-| Benchmarks | The Criterion target is a placeholder; it currently contains no measurements. |
+| Performance measurements | Hit rates are cumulative. See the [metrics API](#api) for exported statistics and [Development](#development) for benchmark coverage. |
 
 Eligible GET/200 responses can be cached within the body-size limit. Request
 headers are forwarded with hop-by-hop fields removed. Credentials, cookies,
@@ -370,9 +369,21 @@ npm run build
 ```
 
 The dashboard lint, Vitest, and build checks also run in GitHub Actions.
-[`cache_bench.rs`](crates/colander-cache/benches/cache_bench.rs) is an empty
-Criterion harness; adding workloads there is needed before reporting repository
-benchmark numbers.
+
+### Cache policy benchmarks
+
+```bash
+cargo bench -p colander-cache --bench cache_bench
+```
+
+Each SIEVE, LRU, and FIFO measurement starts with the same 1,024 resident keys
+and replays 8,192 lookups, inserting on a miss. The hot trace cycles through 64
+resident keys. The scan visits a new key on every lookup. The mixed trace uses a
+Zipf distribution over 4,096 keys with alpha 1.1 and seed 42.
+
+Criterion times the single-threaded policy operations. Trace generation, cache
+warm-up, and teardown happen outside the timed loop. Results include elapsed
+time per trace and lookups per second. CI runs all nine cases once in test mode.
 
 ### Project map
 
