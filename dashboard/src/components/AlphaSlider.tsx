@@ -5,14 +5,24 @@ interface LoadGenStatus {
   total_requests: number;
 }
 
-async function fetchStatus(path: string, options: RequestInit): Promise<LoadGenStatus> {
-  const response = await fetch(path, options);
-  if (!response.ok) throw new Error(`Load generator returned ${response.status}`);
-  const status: LoadGenStatus = await response.json();
-  if (!Number.isFinite(status?.alpha) || !Number.isFinite(status?.total_requests)) {
-    throw new Error("Invalid load generator status");
+async function fetchStatus(path: string, options: RequestInit & { signal: AbortSignal }): Promise<LoadGenStatus> {
+  const request = new AbortController();
+  const cancel = () => request.abort();
+  if (options.signal.aborted) cancel();
+  options.signal.addEventListener("abort", cancel, { once: true });
+  const timeout = setTimeout(cancel, 5000);
+  try {
+    const response = await fetch(path, { ...options, signal: request.signal });
+    if (!response.ok) throw new Error(`Load generator returned ${response.status}`);
+    const status: LoadGenStatus = await response.json();
+    if (!Number.isFinite(status?.alpha) || !Number.isFinite(status?.total_requests)) {
+      throw new Error("Invalid load generator status");
+    }
+    return status;
+  } finally {
+    clearTimeout(timeout);
+    options.signal.removeEventListener("abort", cancel);
   }
-  return status;
 }
 
 export function AlphaSlider() {

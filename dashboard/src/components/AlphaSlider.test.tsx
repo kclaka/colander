@@ -88,3 +88,22 @@ it("drops queued writes when the control unmounts", async () => {
   await act(async () => { active.resolve(status(1.1)); });
   expect(fetch).toHaveBeenCalledTimes(2);
 });
+
+it("can retry a stalled write after its deadline", async () => {
+  vi.useFakeTimers();
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(status(0.8))
+    .mockImplementationOnce((_: string, init: RequestInit) => new Promise<Response>((_, reject) => {
+      init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+    }))
+    .mockResolvedValueOnce(status(1.2));
+  vi.stubGlobal("fetch", fetch);
+  await act(async () => { render(<AlphaSlider />); });
+  change("1.2");
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(slider().value).toBe("0.8");
+  expect(screen.getByRole("alert")).toBeTruthy();
+  await act(async () => { change("1.2"); });
+  expect(slider().value).toBe("1.2");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
