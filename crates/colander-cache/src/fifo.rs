@@ -1,5 +1,5 @@
 use crate::arena::{Arena, Node};
-use crate::traits::{CachePolicy, CacheStats, CachedResponse};
+use crate::traits::{CachePolicy, CacheStats, CachedResponse, InspectableCachePolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,6 +27,15 @@ impl FifoCache {
             misses: 0,
             evictions: 0,
         }
+    }
+}
+
+impl InspectableCachePolicy for FifoCache {
+    fn contains_live(&self, key: &str) -> bool {
+        self.map
+            .get(key)
+            .and_then(|&index| self.arena.get(index))
+            .is_some_and(|node| !node.value.is_expired())
     }
 }
 

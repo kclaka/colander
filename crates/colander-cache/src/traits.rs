@@ -59,3 +59,8 @@ pub trait CachePolicy: Send {
     /// Current statistics snapshot.
     fn stats(&self) -> CacheStats;
 }
+
+/// Policies that can check freshness without recording an access or promoting a key.
+pub trait InspectableCachePolicy: CachePolicy {
+    fn contains_live(&self, key: &str) -> bool;
+}

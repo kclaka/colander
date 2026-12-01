@@ -1,5 +1,5 @@
 use crate::arena::{Arena, Node, NIL};
-use crate::traits::{CachePolicy, CacheStats, CachedResponse};
+use crate::traits::{CachePolicy, CacheStats, CachedResponse, InspectableCachePolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -91,6 +91,15 @@ impl SieveCache {
                 return;
             }
         }
+    }
+}
+
+impl InspectableCachePolicy for SieveCache {
+    fn contains_live(&self, key: &str) -> bool {
+        self.map
+            .get(key)
+            .and_then(|&index| self.arena.get(index))
+            .is_some_and(|node| !node.value.is_expired())
     }
 }
 
