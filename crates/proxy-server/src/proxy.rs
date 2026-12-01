@@ -1,9 +1,10 @@
-use crate::cache_layer::{parse_cache_control, CacheLayer};
+use crate::cache_layer::{parse_cache_control, CacheLayer, HttpLookup};
 use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use bytes::{Bytes, BytesMut};
+use colander_cache::traits::CachedResponse;
 use futures_util::{stream, StreamExt};
 use http_body_util::{BodyExt, BodyStream, StreamBody};
 use hyper::body::{Body as _, Frame};
@@ -47,28 +48,14 @@ pub async fn proxy_handler(
             .unwrap_or(""),
         parts.uri
     );
-    if cacheable_request {
-        let lookup = cache.get(&cache_key);
-        if let Some(cached) = lookup.value {
-            let mut response = Response::builder().status(cached.status);
-            for (key, value) in &cached.headers {
-                response = response.header(key.as_str(), value.as_str());
-            }
-            let mut response = response.body(Body::from(cached.body.clone())).unwrap();
-            let age = response
-                .headers()
-                .get("age")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
-                .saturating_add(cached.inserted_at.elapsed().as_secs());
-            response
-                .headers_mut()
-                .insert("age", HeaderValue::from_str(&age.to_string()).unwrap());
-            add_cache_headers(&mut response, &cache, "HIT");
-            return response;
+    let pending_fill = if cacheable_request {
+        match cache.lookup_http(&cache_key) {
+            HttpLookup::Hit(cached) => return cached_response(&cache, &cached),
+            HttpLookup::Miss(fill) => Some(fill),
         }
-    }
+    } else {
+        None
+    };
 
     let upstream_uri = format!(
         "{}{}",
@@ -101,11 +88,10 @@ pub async fn proxy_handler(
     };
     let (mut parts, mut body) = upstream.into_parts();
     if invalidates && parts.status.as_u16() < 400 {
-        cache.invalidate_http(&cache_key);
+        state.cache.load().invalidate_http(&cache_key);
     }
-    let cacheable = cacheable_request
-        && parts.status == StatusCode::OK
-        && response_is_cacheable(&parts.headers);
+    let pending_fill = pending_fill
+        .filter(|_| parts.status == StatusCode::OK && response_is_cacheable(&parts.headers));
     let ttl = extract_ttl(&parts.headers).unwrap_or(cache.default_ttl());
     let age = parts
         .headers
@@ -123,7 +109,7 @@ pub async fn proxy_handler(
         .is_some_and(|size| size > cache.max_body_size as u64);
 
     let mut buffered = BytesMut::new();
-    if cacheable && !known_large && !ttl.is_zero() {
+    if let Some(fill) = pending_fill.filter(|_| !known_large && !ttl.is_zero()) {
         loop {
             match timeout_at(deadline, body.frame()).await {
                 Ok(Some(Ok(frame))) => {
@@ -156,15 +142,12 @@ pub async fn proxy_handler(
                         .iter()
                         .map(|(key, value)| (key.to_string(), value.to_str().unwrap().to_string()))
                         .collect();
-                    cache.insert(
-                        cache_key,
-                        cache.build_response(
-                            parts.status.as_u16(),
-                            headers,
-                            bytes.clone(),
-                            Some(ttl),
-                        ),
-                    );
+                    fill.store(cache.build_response(
+                        parts.status.as_u16(),
+                        headers,
+                        bytes.clone(),
+                        Some(ttl),
+                    ));
                     let mut response = Response::from_parts(parts, Body::from(bytes));
                     add_cache_headers(&mut response, &cache, "MISS");
                     return response;
@@ -183,6 +166,26 @@ pub async fn proxy_handler(
         timed_body(prefix.chain(BodyStream::new(body)), deadline),
     );
     add_cache_headers(&mut response, &cache, "MISS");
+    response
+}
+
+fn cached_response(cache: &CacheLayer, cached: &CachedResponse) -> Response<Body> {
+    let mut response = Response::builder().status(cached.status);
+    for (key, value) in &cached.headers {
+        response = response.header(key.as_str(), value.as_str());
+    }
+    let mut response = response.body(Body::from(cached.body.clone())).unwrap();
+    let age = response
+        .headers()
+        .get("age")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_add(cached.inserted_at.elapsed().as_secs());
+    response
+        .headers_mut()
+        .insert("age", HeaderValue::from_str(&age.to_string()).unwrap());
+    add_cache_headers(&mut response, cache, "HIT");
     response
 }
 
@@ -307,7 +310,8 @@ mod tests {
     use super::*;
     use axum::{routing::any, Router};
     use hyper_util::rt::TokioExecutor;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
 
     async fn origin(req: Request<Body>) -> Response<Body> {
         let path = req.uri().path().to_owned();
@@ -369,6 +373,11 @@ mod tests {
             observed.fetch_add(1, Ordering::Relaxed);
             origin(request)
         }));
+        let (state, server) = serve_origin(router).await;
+        (state, server, calls)
+    }
+
+    async fn serve_origin(router: Router) -> (Arc<AppState>, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -385,7 +394,7 @@ mod tests {
             client: Client::builder(TokioExecutor::new()).build_http(),
             upstream_url: format!("http://{address}"),
         });
-        (state, server, calls)
+        (state, server)
     }
 
     async fn request(state: &Arc<AppState>, req: Request<Body>) -> Response<Body> {
@@ -496,6 +505,96 @@ mod tests {
             request(&state, get("/resource")).await.headers()["x-cache"],
             "MISS"
         );
+        server.abort();
+    }
+
+    // Pause the first matching request after reading the resource. A PUT commits
+    // its update just before returning to the proxy.
+    fn pausable_origin(method: Method) -> (Router, Arc<Notify>, Arc<Notify>) {
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let updated = Arc::new(AtomicBool::new(false));
+        let pause_next = Arc::new(AtomicBool::new(true));
+        let router = Router::new().fallback(any({
+            let started = started.clone();
+            let resume = resume.clone();
+            move |req: Request<Body>| {
+                let pause = req.method() == method && pause_next.swap(false, Ordering::SeqCst);
+                let write = req.method() == Method::PUT;
+                let updated = updated.clone();
+                let started = started.clone();
+                let resume = resume.clone();
+                async move {
+                    let body = if updated.load(Ordering::SeqCst) {
+                        "new"
+                    } else {
+                        "old"
+                    };
+                    if pause {
+                        started.notify_one();
+                        resume.notified().await;
+                    }
+                    if write {
+                        updated.store(true, Ordering::SeqCst);
+                    }
+                    body
+                }
+            }
+        }));
+        (router, started, resume)
+    }
+
+    fn put() -> Request<Body> {
+        Request::put("/resource").body(Body::empty()).unwrap()
+    }
+
+    async fn assert_get(response: Response<Body>, cache_status: &str, body: &str) {
+        assert_eq!(response.headers()["x-cache"], cache_status);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            body
+        );
+    }
+
+    #[tokio::test]
+    async fn older_get_cannot_overwrite_the_fill_after_a_successful_write() {
+        let (router, started, resume) = pausable_origin(Method::GET);
+        let (state, server) = serve_origin(router).await;
+        let reader = state.clone();
+        let old = tokio::spawn(async move { request(&reader, get("/resource")).await });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+
+        assert_eq!(request(&state, put()).await.status(), StatusCode::OK);
+        assert_get(request(&state, get("/resource")).await, "MISS", "new").await;
+        resume.notify_one();
+        assert_get(old.await.unwrap(), "MISS", "old").await;
+        assert_get(request(&state, get("/resource")).await, "HIT", "new").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_write_invalidates_the_cache_active_when_the_origin_commits() {
+        let (router, started, resume) = pausable_origin(Method::PUT);
+        let (state, server) = serve_origin(router).await;
+        let writer = state.clone();
+        let update = tokio::spawn(async move { request(&writer, put()).await });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+
+        state.cache.store(Arc::new(CacheLayer::new(
+            "fifo",
+            None,
+            64,
+            Duration::from_secs(60),
+            4,
+        )));
+        assert_get(request(&state, get("/resource")).await, "MISS", "old").await;
+        resume.notify_one();
+        assert_eq!(update.await.unwrap().status(), StatusCode::OK);
+        assert_get(request(&state, get("/resource")).await, "MISS", "new").await;
         server.abort();
     }
 

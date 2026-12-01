@@ -11,7 +11,10 @@ control directives bypass lookup and storage. Responses with Set-Cookie, Vary,
 Content-Range, private, no-cache or no-store bypass storage. Vary is conservatively
 bypassed until variant-aware keys are implemented. Host and the complete request
 URI separate cached representations. Successful unsafe methods invalidate the
-GET entry for the requested URI in both policies.
+GET entry for the requested URI in both policies. An earlier GET can finish for
+its caller. The proxy discards that GET's pending cache fill if an intervening
+write succeeded. When a policy reload overlaps the write, invalidation applies
+to the cache active when the origin returns success.
 
 Repeated Cache-Control fields are combined. s-maxage takes precedence over
 max-age regardless of directive order. Invalid or duplicate freshness directives

@@ -5,6 +5,9 @@ use colander_cache::sieve::SieveCache;
 use colander_cache::traits::{CacheStats, CachedResponse};
 
 use bytes::Bytes;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -95,6 +98,8 @@ pub struct CacheLayer {
     demo_mode: AtomicBool,
     default_ttl_secs: AtomicU64,
     pub max_body_size: usize,
+    fill_hasher: RandomState,
+    pending_fills: [FillShard; 64],
 }
 
 impl CacheLayer {
@@ -121,6 +126,8 @@ impl CacheLayer {
             demo_mode: AtomicBool::new(true),
             default_ttl_secs: AtomicU64::new(default_ttl.as_secs()),
             max_body_size,
+            fill_hasher: RandomState::new(),
+            pending_fills: std::array::from_fn(|_| RwLock::default()),
         }
     }
 
@@ -217,8 +224,38 @@ impl CacheLayer {
         }
     }
 
-    /// Invalidate both policy copies after a successful HTTP mutation.
+    fn fill_shard(&self, key: &str) -> &FillShard {
+        let index = self.fill_hasher.hash_one(key) as usize % self.pending_fills.len();
+        &self.pending_fills[index]
+    }
+
+    pub fn lookup_http<'a>(&'a self, key: &'a str) -> HttpLookup<'a> {
+        let shard = self.fill_shard(key);
+        {
+            // Keep both policies' lookup and shadow population together across a write.
+            let _guard = shard.read();
+            if let Some(value) = self.get(key).value {
+                return HttpLookup::Hit(value);
+            }
+        }
+        // The origin request starts only after this registration.
+        let mut fills = shard.write();
+        let entry = fills.entry(key.to_owned()).or_default();
+        entry.count += 1;
+        HttpLookup::Miss(PendingHttpFill {
+            cache: self,
+            key,
+            shard,
+            generation: entry.generation,
+        })
+    }
+
+    /// Invalidate both policy copies and any earlier fills for this key.
     pub fn invalidate_http(&self, key: &str) {
+        let mut fills = self.fill_shard(key).write();
+        if let Some(entry) = fills.get_mut(key) {
+            entry.generation += 1;
+        }
         self.primary.remove(key);
         if let Some(comparison) = &self.comparison {
             comparison.remove(key);
@@ -258,6 +295,70 @@ impl CacheLayer {
             CacheMode::Bench
         }
     }
+}
+
+type FillShard = RwLock<HashMap<String, ActiveFills>>;
+
+#[derive(Default)]
+struct ActiveFills {
+    count: usize,
+    generation: u64,
+}
+
+pub enum HttpLookup<'a> {
+    Hit(Arc<CachedResponse>),
+    Miss(PendingHttpFill<'a>),
+}
+
+pub struct PendingHttpFill<'a> {
+    cache: &'a CacheLayer,
+    key: &'a str,
+    shard: &'a FillShard,
+    generation: u64,
+}
+
+impl PendingHttpFill<'_> {
+    pub fn store(self, value: CachedResponse) {
+        let fills = self.shard.read();
+        if fills[self.key].generation == self.generation {
+            self.cache.insert(self.key.to_owned(), value);
+        }
+    }
+}
+
+impl Drop for PendingHttpFill<'_> {
+    fn drop(&mut self) {
+        let mut fills = self.shard.write();
+        let entry = fills.get_mut(self.key).expect("registered HTTP fill");
+        entry.count -= 1;
+        if entry.count == 0 {
+            fills.remove(self.key);
+        }
+    }
+}
+
+#[test]
+fn canceling_one_reader_keeps_other_fills_and_releases_idle_keys() {
+    let cache = CacheLayer::new("sieve", None, 64, Duration::from_secs(60), 1024);
+    let pending = |key| match cache.lookup_http(key) {
+        HttpLookup::Miss(fill) => fill,
+        HttpLookup::Hit(_) => panic!("expected a cold cache"),
+    };
+    let first = pending("item");
+    let second = pending("item");
+    let other = pending("other");
+    drop(first);
+    cache.invalidate_http("other");
+    let value = cache.build_response(200, vec![], Bytes::from_static(b"item"), None);
+    second.store(value.clone());
+    other.store(value);
+    drop(pending("abandoned"));
+    assert!(cache
+        .pending_fills
+        .iter()
+        .all(|shard| shard.read().is_empty()));
+    assert!(cache.get("item").is_hit());
+    assert!(!cache.get("other").is_hit());
 }
 
 /// Result of a cache lookup, including comparison cache info.
