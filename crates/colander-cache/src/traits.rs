@@ -14,7 +14,7 @@ pub struct CachedResponse {
 
 impl CachedResponse {
     pub fn is_expired(&self) -> bool {
-        self.inserted_at.elapsed() > self.ttl
+        self.inserted_at.elapsed() >= self.ttl
     }
 }
 

@@ -1,5 +1,6 @@
 mod cache_layer;
 mod config;
+mod freshness;
 mod metrics;
 mod proxy;
 mod resp;

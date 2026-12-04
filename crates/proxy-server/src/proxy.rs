@@ -1,4 +1,5 @@
-use crate::cache_layer::{parse_cache_control, CacheLayer, HttpLookup};
+use crate::cache_layer::{CacheLayer, HttpLookup};
+use crate::freshness::Freshness;
 use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::extract::State;
@@ -10,8 +11,8 @@ use http_body_util::{BodyExt, BodyStream, StreamBody};
 use hyper::body::{Body as _, Frame};
 use hyper_util::client::legacy::Client;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::time::{timeout_at, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::time::{timeout_at, Instant as TokioInstant};
 
 pub type HttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Body>;
 
@@ -30,7 +31,7 @@ pub async fn proxy_handler(
     axum::Extension(UpstreamTimeout(timeout)): axum::Extension<UpstreamTimeout>,
     req: Request<Body>,
 ) -> Response<Body> {
-    let deadline = Instant::now() + timeout;
+    let deadline = TokioInstant::now() + timeout;
     let cache = state.cache.load_full();
     let (mut parts, body) = req.into_parts();
     let invalidates = !matches!(
@@ -74,6 +75,7 @@ pub async fn proxy_handler(
     strip_hop_by_hop(&mut parts.headers);
     // Hyper fills Host from the upstream authority instead of the client's host.
     parts.headers.remove("host");
+    let sent_at = Instant::now();
     let upstream = match timeout_at(
         deadline,
         state.client.request(Request::from_parts(parts, body)),
@@ -87,21 +89,23 @@ pub async fn proxy_handler(
         }
         Err(_) => return gateway_error(StatusCode::GATEWAY_TIMEOUT),
     };
+    let received_at = Instant::now();
+    let received_wall = SystemTime::now();
     let (mut parts, mut body) = upstream.into_parts();
     if invalidates && parts.status.as_u16() < 400 {
         state.cache.load().invalidate_http(&cache_key);
     }
-    let cacheable = pending_fill.is_some()
-        && parts.status == StatusCode::OK
-        && response_is_cacheable(&parts.headers);
-    let ttl = extract_ttl(&parts.headers).unwrap_or(cache.default_ttl());
-    let age = parts
-        .headers
-        .get("age")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    let ttl = ttl.saturating_sub(Duration::from_secs(age));
+    let freshness = if pending_fill.is_some() && parts.status == StatusCode::OK {
+        Freshness::from_headers(
+            &parts.headers,
+            cache.default_ttl(),
+            received_wall,
+            received_at,
+            received_at - sent_at,
+        )
+    } else {
+        None
+    };
     strip_hop_by_hop(&mut parts.headers);
     let known_large = parts
         .headers
@@ -110,16 +114,15 @@ pub async fn proxy_handler(
         .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|size| size > cache.max_body_size as u64);
 
-    let pending_fill = pending_fill.and_then(|fill| {
-        if cacheable && !known_large && !ttl.is_zero() {
-            Some(fill)
-        } else {
+    let pending_fill = pending_fill.and_then(|fill| match freshness {
+        Some(freshness) if !known_large => Some((fill, freshness)),
+        _ => {
             fill.skip_storage();
             None
         }
     });
     let mut buffered = BytesMut::new();
-    if let Some(fill) = pending_fill {
+    if let Some((fill, freshness)) = pending_fill {
         loop {
             match timeout_at(deadline, body.frame()).await {
                 Ok(Some(Ok(frame))) => {
@@ -148,17 +151,11 @@ pub async fn proxy_handler(
                 Err(_) => return gateway_error(StatusCode::GATEWAY_TIMEOUT),
                 Ok(None) => {
                     let bytes = buffered.freeze();
-                    let headers = parts
-                        .headers
-                        .iter()
-                        .map(|(key, value)| (key.to_string(), value.to_str().unwrap().to_string()))
-                        .collect();
-                    fill.store(cache.build_response(
-                        parts.status.as_u16(),
-                        headers,
-                        bytes.clone(),
-                        Some(ttl),
-                    ));
+                    if let Some(entry) = freshness.into_entry(&parts, bytes.clone()) {
+                        fill.store(entry);
+                    } else {
+                        fill.skip_storage();
+                    }
                     let mut response = Response::from_parts(parts, Body::from(bytes));
                     add_cache_headers(&mut response, &cache, "MISS");
                     return response;
@@ -201,7 +198,7 @@ fn cached_response(cache: &CacheLayer, cached: &CachedResponse) -> Response<Body
     response
 }
 
-fn timed_body<S>(frames: S, deadline: Instant) -> Body
+fn timed_body<S>(frames: S, deadline: TokioInstant) -> Body
 where
     S: futures_util::Stream<Item = Result<Frame<Bytes>, hyper::Error>> + Send + 'static,
 {
@@ -295,31 +292,10 @@ fn request_is_cacheable(method: &Method, headers: &HeaderMap) -> bool {
         })
 }
 
-fn response_is_cacheable(headers: &HeaderMap) -> bool {
-    // Until variant selection is implemented, any Vary response bypasses storage.
-    !headers.contains_key("set-cookie")
-        && !headers.contains_key("vary")
-        && !headers.contains_key("content-range")
-        && headers.values().all(|value| value.to_str().is_ok())
-        && parse_cache_control(&cache_control(headers)).cacheable
-}
-
-fn cache_control(headers: &HeaderMap) -> String {
-    headers
-        .get_all("cache-control")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn extract_ttl(headers: &HeaderMap) -> Option<Duration> {
-    parse_cache_control(&cache_control(headers)).max_age
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache_layer::parse_cache_control;
     use axum::{routing::any, Router};
     use hyper_util::rt::TokioExecutor;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -353,6 +329,19 @@ mod tests {
             }
             "/multiple" => response = response.header("cache-control", "private=\"X-Secret\""),
             "/age" => response = response.header("age", "120"),
+            "/expired" => {
+                response = Response::builder().header("expires", "Sun, 06 Nov 1994 08:49:37 GMT")
+            }
+            "/expires-zero" => response = Response::builder().header("expires", "0"),
+            "/expires-future" => {
+                let future = SystemTime::now() + Duration::from_secs(60);
+                response = Response::builder().header("expires", httpdate::fmt_http_date(future));
+            }
+            "/max-age-wins" => response = response.header("expires", "0"),
+            "/older-origin" => {
+                let date = SystemTime::now() - Duration::from_secs(15);
+                response = response.header("date", httpdate::fmt_http_date(date));
+            }
             "/hop" => {
                 response = response
                     .header("connection", "x-hop")
@@ -498,6 +487,40 @@ mod tests {
                 );
             }
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn origin_expiration_controls_reuse() {
+        let (state, server, calls) = setup().await;
+        for (path, second) in [
+            ("/expired", "MISS"),
+            ("/expires-zero", "MISS"),
+            ("/expires-future", "HIT"),
+            ("/max-age-wins", "HIT"),
+        ] {
+            assert_get(request(&state, get(path)).await, "MISS", "body").await;
+            let response = request(&state, get(path)).await;
+            assert_eq!(response.headers()["x-cache"], second, "{path}");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hit_age_includes_time_since_the_origin_date() {
+        let (state, server, _) = setup().await;
+        assert_get(request(&state, get("/older-origin")).await, "MISS", "body").await;
+        let hit = request(&state, get("/older-origin")).await;
+        assert_eq!(hit.headers()["x-cache"], "HIT");
+        assert!(
+            hit.headers()["age"]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 15
+        );
         server.abort();
     }
 

@@ -223,7 +223,7 @@ impl CacheLayer {
         }
     }
 
-    /// Build a CachedResponse from raw HTTP response parts.
+    #[cfg(test)]
     pub fn build_response(
         &self,
         status: u16,
