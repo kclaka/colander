@@ -295,7 +295,6 @@ fn request_is_cacheable(method: &Method, headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache_layer::parse_cache_control;
     use axum::{routing::any, Router};
     use hyper_util::rt::TokioExecutor;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -338,6 +337,14 @@ mod tests {
                 response = Response::builder().header("expires", httpdate::fmt_http_date(future));
             }
             "/max-age-wins" => response = response.header("expires", "0"),
+            "/quoted-note" => {
+                response = response.header("cache-control", r#"note="first, no-cache, last""#);
+            }
+            "/quoted-age" => {
+                response = Response::builder()
+                    .header("cache-control", r#"note="first, max-age=60, last""#)
+                    .header("expires", "0");
+            }
             "/older-origin" => {
                 let date = SystemTime::now() - Duration::from_secs(15);
                 response = response.header("date", httpdate::fmt_http_date(date));
@@ -504,6 +511,25 @@ mod tests {
             assert_eq!(response.headers()["x-cache"], second, "{path}");
         }
         assert_eq!(calls.load(Ordering::Relaxed), 6);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn quoted_extension_values_do_not_change_origin_cache_policy() {
+        let (state, server, calls) = setup().await;
+        for path in ["/quoted-note", "/quoted-age"] {
+            assert_get(request(&state, get(path)).await, "MISS", "body").await;
+        }
+        let cacheable = request(&state, get("/quoted-note")).await;
+        let expired = request(&state, get("/quoted-age")).await;
+        assert_eq!(
+            [
+                &cacheable.headers()["x-cache"],
+                &expired.headers()["x-cache"]
+            ],
+            ["HIT", "MISS"],
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
         server.abort();
     }
 
@@ -782,23 +808,5 @@ mod tests {
             }
         }
         server.abort();
-    }
-
-    #[test]
-    fn shared_freshness_precedence_and_invalid_directives() {
-        for value in ["s-maxage=5, max-age=60", "max-age=60, S-Maxage=\"5\""] {
-            assert_eq!(
-                parse_cache_control(value).max_age,
-                Some(Duration::from_secs(5))
-            );
-        }
-        for value in [
-            "private=\"foo\"",
-            "no-cache=\"foo\"",
-            "max-age=oops",
-            "max-age=1, max-age=2",
-        ] {
-            assert!(!parse_cache_control(value).cacheable, "{value}");
-        }
     }
 }

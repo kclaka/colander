@@ -1,6 +1,8 @@
-use crate::cache_layer::parse_cache_control;
+mod cache_control;
+
 use axum::http::{response::Parts, HeaderMap};
 use bytes::Bytes;
+use cache_control::CacheControl;
 use colander_cache::traits::CachedResponse;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,16 +27,12 @@ impl Freshness {
         {
             return None;
         }
-        let directives = headers
-            .get_all("cache-control")
-            .iter()
-            .map(|value| value.to_str().unwrap())
-            .collect::<Vec<_>>()
-            .join(",");
-        let control = parse_cache_control(&directives);
-        if !control.cacheable {
-            return None;
-        }
+        let control = CacheControl::parse(
+            headers
+                .get_all("cache-control")
+                .iter()
+                .map(|value| value.to_str().unwrap()),
+        )?;
 
         let date = header_or(headers, "date", received_wall, |s| {
             httpdate::parse_http_date(s).ok()

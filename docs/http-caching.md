@@ -28,9 +28,12 @@ admission rules. A canceled fetch allows a waiter to take over. The original
 request deadline covers both waiting and forwarding. Requests that bypass cache
 lookup go directly to the origin.
 
-The proxy combines repeated `Cache-Control` fields. It uses `s-maxage`, `max-age`,
-`Expires`, then the configured default TTL, in that order. With `Expires`, the
-freshness lifetime runs from the origin's `Date` to `Expires`. If `Date` is
+The proxy reads directives across repeated `Cache-Control` fields. Quoted
+arguments can contain commas and escaped quotes. For example, an extension such
+as `note="first, no-cache, last"` carries one value. A separate `no-cache`
+directive makes the response ineligible for storage. The proxy uses `s-maxage`,
+`max-age`, `Expires`, then the configured default TTL, in that order. The
+`Expires` lifetime runs from the origin's `Date` to `Expires`. If `Date` is
 absent, the interval starts when the proxy receives the headers.
 Malformed or duplicate freshness directives bypass storage. The same applies to
 an invalid or repeated `Date`, `Age`, or `Expires` used in the calculation.
