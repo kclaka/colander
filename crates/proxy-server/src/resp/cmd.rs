@@ -46,7 +46,7 @@ pub fn dispatch(frame: &BytesFrame, state: &AppState) -> BytesFrame {
             let count = args[1..].iter().filter(|key| cache.remove_raw(key)).count();
             BytesFrame::Integer(count as i64)
         }
-        b"TTL" if args.len() == 2 => BytesFrame::Integer(cache.raw_ttl(args[1])),
+        b"TTL" if args.len() == 2 => BytesFrame::Integer(ttl_seconds(cache.raw_ttl(args[1]))),
         b"GET" | b"SET" | b"DEL" | b"TTL" => error_frame("ERR wrong number of arguments"),
         b"EXPIRE" => error_frame("ERR EXPIRE is not supported; use SET with EX or PX"),
         _ => error_frame("ERR unknown or unsupported command"),
@@ -55,6 +55,14 @@ pub fn dispatch(frame: &BytesFrame, state: &AppState) -> BytesFrame {
 
 fn error_frame(message: &str) -> BytesFrame {
     BytesFrame::Error(message.into())
+}
+
+fn ttl_seconds(remaining: Option<Duration>) -> i64 {
+    match remaining {
+        None => -2,
+        Some(Duration::MAX) => -1,
+        Some(ttl) => i64::try_from((ttl.as_millis() + 500) / 1000).unwrap_or(i64::MAX),
+    }
 }
 
 fn parse_set_options(args: &[&Bytes]) -> Result<Option<Duration>, &'static str> {
@@ -157,6 +165,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_get_records_resp_cache_hits_and_misses() {
+        let state = state();
+        command(&state, &[b"SET", b"live", b"value"]);
+        command(&state, &[b"GET", b"live"]);
+        command(&state, &[b"GET", b"missing"]);
+        assert_eq!(command(&state, &[b"TTL", b"live"]), BytesFrame::Integer(-1));
+        assert_eq!(
+            command(&state, &[b"TTL", b"missing"]),
+            BytesFrame::Integer(-2)
+        );
+        assert_eq!(
+            command(&state, &[b"DEL", b"live", b"live", b"missing"]),
+            BytesFrame::Integer(1)
+        );
+        let stats = state.cache.load().primary_stats();
+        assert_eq!((stats.hits, stats.misses, stats.current_size), (1, 1, 0));
+    }
+
+    #[test]
+    fn ttl_rounds_at_half_seconds() {
+        for (millis, seconds) in [(1, 0), (499, 0), (500, 1), (10_499, 10), (10_500, 11)] {
+            assert_eq!(ttl_seconds(Some(Duration::from_millis(millis))), seconds);
+        }
+        assert_eq!(ttl_seconds(Some(Duration::from_secs(u64::MAX))), i64::MAX);
+    }
+
+    #[tokio::test]
     async fn persistent_ttl_expiration_and_delete_semantics() {
         let state = state();
         command(&state, &[b"SET", b"key", b"value"]);
@@ -178,10 +213,7 @@ mod tests {
             BytesFrame::Integer(1)
         );
         command(&state, &[b"SET", b"key", b"value", b"PX", b"10000"]);
-        assert!(matches!(
-            command(&state, &[b"TTL", b"key"]),
-            BytesFrame::Integer(0..=10)
-        ));
+        assert_eq!(command(&state, &[b"TTL", b"key"]), BytesFrame::Integer(10));
         assert_eq!(state.cache.load().comparison_stats().unwrap().hits, 0);
         assert_eq!(state.cache.load().comparison_stats().unwrap().misses, 0);
     }

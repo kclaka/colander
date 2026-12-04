@@ -71,6 +71,22 @@ impl CacheInner {
         }
     }
 
+    fn remove_live(&self, key: &str) -> bool {
+        match self {
+            CacheInner::Sieve(c) => c.remove_live(key),
+            CacheInner::Lru(c) => c.remove_live(key),
+            CacheInner::Fifo(c) => c.remove_live(key),
+        }
+    }
+
+    fn remaining_ttl(&self, key: &str) -> Option<Duration> {
+        match self {
+            CacheInner::Sieve(c) => c.remaining_ttl(key),
+            CacheInner::Lru(c) => c.remaining_ttl(key),
+            CacheInner::Fifo(c) => c.remaining_ttl(key),
+        }
+    }
+
     fn stats(&self) -> CacheStats {
         match self {
             CacheInner::Sieve(c) => c.stats(),
@@ -194,9 +210,7 @@ impl CacheLayer {
     }
 
     pub fn remove_raw(&self, key: &[u8]) -> bool {
-        let key = raw_key(key);
-        // Expired entries count as absent, as they do for GET.
-        self.primary.get(&key).is_some() && self.primary.remove(&key)
+        self.primary.remove_live(&raw_key(key))
     }
 
     /// SET without an expiration is persistent until eviction or deletion.
@@ -211,16 +225,8 @@ impl CacheLayer {
         self.primary.insert(raw_key(key), response);
     }
 
-    pub fn raw_ttl(&self, key: &[u8]) -> i64 {
-        match self.get_raw(key) {
-            None => -2,
-            Some(entry) if entry.ttl == Duration::MAX => -1,
-            Some(entry) => entry
-                .ttl
-                .saturating_sub(entry.inserted_at.elapsed())
-                .as_secs()
-                .min(i64::MAX as u64) as i64,
-        }
+    pub fn raw_ttl(&self, key: &[u8]) -> Option<Duration> {
+        self.primary.remaining_ttl(&raw_key(key))
     }
 
     #[cfg(test)]

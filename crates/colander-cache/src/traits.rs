@@ -64,3 +64,16 @@ pub trait CachePolicy: Send {
 pub trait InspectableCachePolicy: CachePolicy {
     fn contains_live(&self, key: &str) -> bool;
 }
+
+/// Read a stored entry without updating statistics or eviction order.
+/// The entry may have expired since insertion.
+pub trait CacheEntryLookup: CachePolicy {
+    fn stored_entry(&self, key: &str) -> Option<&CachedResponse>;
+}
+
+impl<T: CacheEntryLookup> InspectableCachePolicy for T {
+    fn contains_live(&self, key: &str) -> bool {
+        self.stored_entry(key)
+            .is_some_and(|entry| !entry.is_expired())
+    }
+}

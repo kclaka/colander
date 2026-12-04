@@ -1,6 +1,9 @@
-use crate::traits::{CachePolicy, CacheStats, CachedResponse, InspectableCachePolicy};
+use crate::traits::{
+    CacheEntryLookup, CachePolicy, CacheStats, CachedResponse, InspectableCachePolicy,
+};
 use parking_lot::RwLock;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// Maximum number of independent shards.
 const NUM_SHARDS: usize = 64;
@@ -71,6 +74,36 @@ impl<T: CachePolicy> ShardedCache<T> {
         shard.remove(key)
     }
 
+    /// Remove the entry and report whether it was live, without recording a lookup.
+    pub fn remove_live(&self, key: &str) -> bool
+    where
+        T: InspectableCachePolicy,
+    {
+        let mut shard = self.shards[self.shard_index(key)].write();
+        let live = shard.contains_live(key);
+        shard.remove(key);
+        live
+    }
+
+    /// Inspect the remaining TTL without recording a lookup or promoting the key.
+    /// Expired entries are removed lazily. A persistent entry returns Duration::MAX.
+    pub fn remaining_ttl(&self, key: &str) -> Option<Duration>
+    where
+        T: CacheEntryLookup,
+    {
+        let mut shard = self.shards[self.shard_index(key)].write();
+        let entry = shard.stored_entry(key)?;
+        if entry.ttl == Duration::MAX {
+            return Some(Duration::MAX);
+        }
+        let remaining = entry.ttl.saturating_sub(entry.inserted_at.elapsed());
+        if remaining.is_zero() {
+            shard.remove(key);
+            return None;
+        }
+        Some(remaining)
+    }
+
     /// Total number of entries across all shards.
     pub fn len(&self) -> usize {
         self.shards.iter().map(|s| s.read().len()).sum()
@@ -125,6 +158,46 @@ mod tests {
             inserted_at: Instant::now(),
             ttl: Duration::from_secs(60),
         }
+    }
+
+    #[test]
+    fn inspecting_ttl_leaves_eviction_order_and_lookup_counts_unchanged() {
+        fn check<T: CacheEntryLookup>(policy: T) {
+            // Keep the three competing entries in one two-slot shard.
+            let cache = ShardedCache {
+                name: policy.name(),
+                shards: Box::new([RwLock::new(policy)]),
+            };
+            cache.insert("first".into(), resp());
+            cache.insert("second".into(), resp());
+            assert!(cache.remaining_ttl("first").is_some());
+            cache.insert("third".into(), resp());
+            assert!(!cache.remove_live("first"));
+            assert!(cache.remove_live("second"));
+            assert!(cache.remove_live("third"));
+
+            let expired = CachedResponse {
+                ttl: Duration::ZERO,
+                ..resp()
+            };
+            cache.insert("ttl".into(), expired.clone());
+            cache.insert("del".into(), expired);
+            assert_eq!(cache.remaining_ttl("ttl"), None);
+            assert!(!cache.remove_live("del"));
+            let stats = cache.stats();
+            assert_eq!(
+                (
+                    stats.hits,
+                    stats.misses,
+                    stats.evictions,
+                    stats.current_size
+                ),
+                (0, 0, 1, 0)
+            );
+        }
+        check(SieveCache::new(2));
+        check(LruCache::new(2));
+        check(FifoCache::new(2));
     }
 
     #[test]
