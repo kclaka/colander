@@ -318,11 +318,13 @@ The RESP2 listener supports a small cache-oriented command set:
 | `GET key` | Return a value or nil |
 | `SET key value [EX seconds \| PX milliseconds]` | Store a value with an optional positive TTL; without EX/PX, it remains until eviction or deletion |
 | `DEL key [key ...]` | Return the number of live entries deleted |
-| `TTL key` | Return seconds remaining, `-1` for no expiration, or `-2` for a missing key |
+| `TTL key` | Return the remaining lifetime rounded to the nearest second, `-1` for no expiration, or `-2` for a missing key |
 
 Unsupported commands and options return errors, including `EXPIRE`, `COMMAND`,
 and `SET ... NX`. RESP and HTTP use separate key namespaces within the same
-bounded primary cache. RESP operations do not update the comparison cache.
+bounded primary cache. Of the RESP commands, only `GET` contributes to the
+primary hit and miss counters. `TTL` inspects a key in its current eviction
+position. All RESP commands operate on the primary cache.
 Values are limited by `max_body_size_bytes`; incoming frames are limited to 8 MiB.
 
 With `redis-cli` installed and RESP enabled:

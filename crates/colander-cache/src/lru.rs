@@ -1,5 +1,5 @@
 use crate::arena::{Arena, Node};
-use crate::traits::{CachePolicy, CacheStats, CachedResponse, InspectableCachePolicy};
+use crate::traits::{CacheEntryLookup, CachePolicy, CacheStats, CachedResponse};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -33,12 +33,10 @@ impl LruCache {
     }
 }
 
-impl InspectableCachePolicy for LruCache {
-    fn contains_live(&self, key: &str) -> bool {
-        self.map
-            .get(key)
-            .and_then(|&index| self.arena.get(index))
-            .is_some_and(|node| !node.value.is_expired())
+impl CacheEntryLookup for LruCache {
+    fn stored_entry(&self, key: &str) -> Option<&CachedResponse> {
+        let index = *self.map.get(key)?;
+        Some(self.arena.get(index)?.value.as_ref())
     }
 }
 
