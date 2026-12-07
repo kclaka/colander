@@ -431,50 +431,6 @@ impl CacheLookup {
     }
 }
 
-/// Parse Cache-Control header to determine cacheability and TTL.
-pub fn parse_cache_control(value: &str) -> CacheControl {
-    let mut result = CacheControl {
-        cacheable: true,
-        max_age: None,
-    };
-
-    let mut max_age = None;
-    let mut shared_max_age = None;
-    for directive in value.split(',') {
-        let (name, argument) = directive
-            .trim()
-            .split_once('=')
-            .map_or((directive.trim(), None), |(name, value)| {
-                (name.trim(), Some(value.trim().trim_matches('"')))
-            });
-        if ["no-store", "no-cache", "private"]
-            .iter()
-            .any(|candidate| name.eq_ignore_ascii_case(candidate))
-        {
-            result.cacheable = false;
-        }
-        if name.eq_ignore_ascii_case("max-age") || name.eq_ignore_ascii_case("s-maxage") {
-            let target = if name.eq_ignore_ascii_case("s-maxage") {
-                &mut shared_max_age
-            } else {
-                &mut max_age
-            };
-            match argument.and_then(|value| value.parse::<u64>().ok()) {
-                Some(seconds) if target.is_none() => *target = Some(Duration::from_secs(seconds)),
-                _ => result.cacheable = false, // Invalid or duplicate freshness is unsafe to reuse.
-            }
-        }
-    }
-    result.max_age = shared_max_age.or(max_age);
-
-    result
-}
-
-pub struct CacheControl {
-    pub cacheable: bool,
-    pub max_age: Option<Duration>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

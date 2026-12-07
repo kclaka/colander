@@ -241,7 +241,7 @@ RESP to loopback, while built-in defaults bind it to all interfaces.
 | `upstream.url` | `http://127.0.0.1:3000` | Origin; the current client uses HTTP |
 | `upstream.timeout_ms` | `5000` | Deadline for upstream headers and response-body reads |
 | `cache.capacity` | `10000` | Entry limit **per policy**, distributed across shards |
-| `cache.default_ttl_seconds` | `60` | Lifetime when a response supplies no parsed max-age |
+| `cache.default_ttl_seconds` | `60` | Fallback lifetime for eligible responses that omit `s-maxage`, `max-age`, and `Expires` |
 | `cache.max_body_size_bytes` | `1048576` | Largest body admitted to the HTTP cache (1 MiB) |
 | `cache.eviction_policy` | `"sieve"` | `"sieve"`, `"lru"`, or `"fifo"` |
 | `cache.comparison_policy` | `"lru"` | Omit this key inside `[cache]` to disable comparison |
